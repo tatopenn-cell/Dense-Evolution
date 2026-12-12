@@ -20,6 +20,13 @@ Three tools, each independent of the others:
   sample can still break an input the sample did not contain; this is the
   step that catches it.
 
+* `toffoli_profile` -- the cost of a circuit as it runs: for every Toffoli-like
+  gate, on how many inputs it executes, so that the gates that always run, the
+  conditioned ones and the dead ones can be told apart, and the expected
+  Toffoli count per shot is the sum of their weights. The static count
+  (`toffoli_count`) treats every gate as if it always ran; the profile shows
+  how far that is from what the circuit pays.
+
 `circuit_to_qasm3` writes a circuit back as OpenQASM 3 text that
 ``QASMParser(extended=True)`` reads again to the same ops.
 
@@ -38,6 +45,7 @@ rewrite that is exact by construction.
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -46,7 +54,8 @@ from .parser import QASMCircuit
 
 __all__ = ["cancel_inverse_pairs", "greedy_delete", "equivalence_check",
            "exhaustive_equivalence", "reduce_with_counterexamples",
-           "gate_counts", "toffoli_count", "circuit_to_qasm3"]
+           "gate_counts", "toffoli_count", "toffoli_profile", "ToffoliProfile",
+           "circuit_to_qasm3"]
 
 _SELF_INVERSE = frozenset(('x', 'cx', 'ccx', 'cz', 'z', 'swap', 'cswap', 'h'))
 _TOFFOLI_LIKE = ('ccx', 'ccz', 'cswap')
@@ -107,6 +116,125 @@ def toffoli_count(circuit) -> int:
     conditioned op as if it always ran. An ``h; ccx; h`` triple counts once."""
     return sum(1 for op in _ops_of(circuit)
                if op.get('type', 'gate') == 'gate' and op['name'] in _TOFFOLI_LIKE)
+
+
+# ── profile of the executed cost ────────────────────────────────────────
+@dataclass
+class ToffoliProfile:
+    """Result of `toffoli_profile`.
+
+    ``op_index[k]`` is the position in the circuit of the k-th Toffoli-like gate
+    (the ``h`` of an ``h; ccx; h`` triple), ``names[k]`` its name, and
+    ``executed[k]`` the number of inputs on which it ran (a gate conditioned on
+    a classical bit runs only where the bit holds). ``n_inputs`` is the number
+    of inputs profiled.
+    """
+    n_inputs: int
+    op_index: np.ndarray
+    names: List[str]
+    executed: np.ndarray
+
+    @property
+    def static_count(self) -> int:
+        """Number of Toffoli-like gates in the circuit, each counted once."""
+        return len(self.op_index)
+
+    @property
+    def weight(self) -> np.ndarray:
+        """Expected executions per shot of every gate, in [0, 1]."""
+        return self.executed / self.n_inputs
+
+    @property
+    def expected_per_shot(self) -> float:
+        """Expected Toffoli-like gates executed per shot (sum of the weights)."""
+        return float(self.executed.sum() / self.n_inputs)
+
+    @property
+    def always(self) -> np.ndarray:
+        """Positions k of the gates that run on every input."""
+        return np.flatnonzero(self.executed == self.n_inputs)
+
+    @property
+    def dead(self) -> np.ndarray:
+        """Positions k of the gates that run on no input."""
+        return np.flatnonzero(self.executed == 0)
+
+    @property
+    def conditional(self) -> np.ndarray:
+        """Positions k of the gates that run on some inputs and not on others."""
+        return np.flatnonzero((self.executed > 0) & (self.executed < self.n_inputs))
+
+    def summary(self) -> Dict[str, float]:
+        """Counts and expected cost by class: always, conditional, dead."""
+        w = self.weight
+        return {
+            'n_inputs': self.n_inputs,
+            'static': self.static_count,
+            'expected_per_shot': self.expected_per_shot,
+            'always': len(self.always), 'always_weight': float(w[self.always].sum()),
+            'conditional': len(self.conditional),
+            'conditional_weight': float(w[self.conditional].sum()),
+            'dead': len(self.dead),
+        }
+
+
+def toffoli_profile(circuit, n_qubits: int, n_cbits: int,
+                    load: Callable[[object, np.ndarray], None],
+                    batches: Sequence[np.ndarray], seed: int = 0) -> ToffoliProfile:
+    """Run ``circuit`` on every input of ``batches`` and count, for every
+    Toffoli-like gate, on how many inputs it executes.
+
+    ``batches`` is a list of 1-D arrays of input values and ``load(sim, values)``
+    writes one batch into a `BitPhaseSimulator` (the same convention as
+    `exhaustive_equivalence`). A Toffoli-like gate is a ``ccx``, a ``ccz``, a
+    ``cswap`` or an ``h; ccx; h`` triple.
+
+    Each input is run once. When the circuit measures in the X basis the
+    outcomes are random, so the counts are those of one draw per input (set
+    ``seed`` to repeat it): a gate with zero executions did not run in these
+    runs, which is evidence that it never runs, not a proof; a gate that runs
+    on every input here might skip an outcome that was not drawn.
+    """
+    from ..backends.bitphase import BitPhaseSimulator
+
+    ops = _ops_of(circuit)
+    probe = BitPhaseSimulator(n_qubits, n_cbits, shots=1)
+    steps = []
+    op_index: List[int] = []
+    names: List[str] = []
+    i, n = 0, len(ops)
+    while i < n:
+        op = ops[i]
+        is_gate = op.get('type', 'gate') == 'gate'
+        width = 3 if (is_gate and op['name'] == 'h') else 1
+        prog = probe.compile(ops[i:i + width])
+        if is_gate and (op['name'] in _TOFFOLI_LIKE or (
+                width == 3 and ops[i + 1].get('type', 'gate') == 'gate'
+                and ops[i + 1]['name'] == 'ccx')):
+            name = op['name'] if width == 1 else 'h;ccx;h'
+            steps.append((prog, len(op_index)))
+            op_index.append(i)
+            names.append(name)
+        else:
+            steps.append((prog, -1))
+        i += width
+
+    executed = np.zeros(len(op_index), dtype=np.int64)
+    total = 0
+    for k, values in enumerate(batches):
+        values = np.asarray(values)
+        sim = BitPhaseSimulator(n_qubits, n_cbits, shots=len(values), seed=seed + k,
+                                count_toffoli=True)
+        load(sim, values)
+        for prog, slot in steps:
+            if slot < 0:
+                sim._execute(prog)
+            else:
+                before = sim.toffoli_executed
+                sim._execute(prog)
+                executed[slot] += sim.toffoli_executed - before
+        total += len(values)
+    return ToffoliProfile(total, np.asarray(op_index, dtype=np.int64), names, executed)
 
 
 # ── provable rewrite ────────────────────────────────────────────────────

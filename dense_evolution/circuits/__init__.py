@@ -5,7 +5,7 @@ from .compiler import QuantumTranspiler
 from .reduce import (
     cancel_inverse_pairs, greedy_delete, equivalence_check,
     exhaustive_equivalence, reduce_with_counterexamples,
-    gate_counts, toffoli_count, circuit_to_qasm3,
+    gate_counts, toffoli_count, toffoli_profile, ToffoliProfile, circuit_to_qasm3,
 )
 from .registry import HAS_JAX, NoiseModel, NoiseSpec, QuantumHardwareRegistry
 from .topology import entangling_layer, VALID_PATTERNS
@@ -30,7 +30,7 @@ __all__ = [
     "QuantumTranspiler",
     "cancel_inverse_pairs", "greedy_delete", "equivalence_check",
     "exhaustive_equivalence", "reduce_with_counterexamples",
-    "gate_counts", "toffoli_count", "circuit_to_qasm3",
+    "gate_counts", "toffoli_count", "toffoli_profile", "ToffoliProfile", "circuit_to_qasm3",
     "HAS_JAX", "NoiseModel", "NoiseSpec", "QuantumHardwareRegistry",
     "entangling_layer", "VALID_PATTERNS",
     "qft",

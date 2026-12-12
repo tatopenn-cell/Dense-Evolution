@@ -7,7 +7,7 @@ from .circuits.parser import QASMParser, QASMCircuit, QASMUnsupportedError
 from .circuits.reduce import (
     cancel_inverse_pairs, greedy_delete, equivalence_check,
     exhaustive_equivalence, reduce_with_counterexamples,
-    gate_counts, toffoli_count, circuit_to_qasm3,
+    gate_counts, toffoli_count, toffoli_profile, ToffoliProfile, circuit_to_qasm3,
 )
 from .circuits.compiler import QuantumTranspiler
 from .noise import (NoiseModel, NoiseSpec, global_depolarizing_channel, amplitude_damping_channel,
@@ -91,7 +91,7 @@ __all__ = [
     "QASMParser", "QASMCircuit", "QASMUnsupportedError", "QuantumTranspiler",
     "cancel_inverse_pairs", "greedy_delete", "equivalence_check",
     "exhaustive_equivalence", "reduce_with_counterexamples",
-    "gate_counts", "toffoli_count", "circuit_to_qasm3",
+    "gate_counts", "toffoli_count", "toffoli_profile", "ToffoliProfile", "circuit_to_qasm3",
     "NoiseModel", "NoiseSpec", "QuantumHardwareRegistry",
     "GATES", "PARAMETRIC_GATES", "GATE_IDS",
     "entangling_layer", "qft",
