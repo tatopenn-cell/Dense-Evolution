@@ -61,6 +61,15 @@ class QASMCircuit:
         return iter(self.to_tuples())
 
 
+class QASMUnsupportedError(NotImplementedError):
+    """A QASM construct the state-vector simulators cannot execute.
+
+    Raised by `QASMParser` in strict mode (the default) instead of dropping
+    the construct: a circuit that silently loses a `measure`, `reset`, `if`
+    or `gphase` would run as a different, partial circuit with no signal.
+    """
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Parser
 # ─────────────────────────────────────────────────────────────────────────────
@@ -80,7 +89,35 @@ class QASMParser:
     - Range syntax  q[0:3]  expanded to individual qubits
     - Bare register name (no index) resolved to qubit 0 of that register
     - Silent fallback (0.0) for unparseable parameter expressions
+
+    Strict mode (default, ``strict=True``)
+    --------------------------------------
+    The parser raises `QASMUnsupportedError` (a `NotImplementedError`) for
+    every construct it cannot execute, instead of dropping it:
+    `reset`; `if` (statement or block); `while`; `def`; a `for` loop whose
+    bounds cannot be resolved; `gphase`; classical assignments such as
+    `b[0] = !b[0]`; a `measure` that is followed by a gate on the measured
+    qubit (a mid-circuit measurement); an index outside a declared register
+    or a register that was never declared; any statement it cannot parse.
+    A `measure` after which the measured qubit is never touched again (the
+    usual final measurement) does not change the state vector and is
+    accepted. ``QASMParser(strict=False)`` keeps the previous lenient
+    behaviour.
     """
+
+    def __init__(self, strict: bool = True):
+        self.strict = strict
+
+    def _unsupported(self, what: str, stmt: str = '') -> 'QASMUnsupportedError':
+        """Build the strict-mode error; the statement is clipped to 80 chars."""
+        stmt = re.sub(r'\s+', ' ', stmt).strip()
+        if len(stmt) > 80:
+            stmt = stmt[:77] + '...'
+        suffix = f": '{stmt}'" if stmt else ''
+        return QASMUnsupportedError(
+            f"unsupported QASM construct ({what}){suffix}. "
+            "Use QASMParser(strict=False) to drop it silently (the circuit "
+            "then runs without it).")
 
     # ── compiled regexes ────────────────────────────────────────────
     _RE_BLOCK_CMT  = re.compile(r'/\*.*?\*/', re.DOTALL)
@@ -92,6 +129,12 @@ class QASMParser:
     _RE_QREG3      = re.compile(r'^qubit(?:\s*\[(\d+)\])?\s+([a-zA-Z_]\w*)')
     _RE_CREG3      = re.compile(r'^bit(?:\s*\[(\d+)\])?\s+([a-zA-Z_]\w*)')
     _RE_GATE_HEAD  = re.compile(r'^([a-zA-Z_]\w*)(?:\((.*)\))?$')
+    # `b[0] = measure q[0]` (QASM 3) and `measure q[0] -> c[0]` (QASM 2/3)
+    _RE_MEASURE_ASSIGN = re.compile(
+        r'^[a-zA-Z_]\w*(?:\[[^\]]*\])?\s*=\s*measure\s+(.+)$', re.IGNORECASE)
+    _RE_MEASURE_ARROW  = re.compile(r'^measure\s+(.+?)\s*(?:->.*)?$', re.IGNORECASE)
+    # any other classical assignment: `b[0] = !b[0]`, `x = 3`, ...
+    _RE_ASSIGN         = re.compile(r'^[a-zA-Z_]\w*(?:\[[^\]]*\])?\s*[-+*/^&|]?=')
 
     # QASM 3.0 `for <type> <var> in [start:end] {` — range is INCLUSIVE
     # of `end` per the OpenQASM 3 spec (unlike this parser's own q[a:b]
@@ -278,6 +321,9 @@ class QASMParser:
             open_brace = m.end() - 1
             close_brace = self._find_matching_brace(s, open_brace)
             if close_brace is None:
+                if self.strict:
+                    raise self._unsupported(f"unbalanced braces in '{keyword}' block",
+                                            s[m.start():m.start() + 80])
                 # Unbalanced braces — bail out rather than loop forever;
                 # leftover text falls through to the existing _SKIP path.
                 break
@@ -286,6 +332,7 @@ class QASMParser:
             replacement = ''
             if keyword == 'for':
                 fm = self._RE_FOR_HEAD.search(header + '{')
+                resolved = False
                 if fm:
                     var, start_e, end_e = fm.group(1), fm.group(2), fm.group(3)
                     start_v = self._resolve_int_expr(start_e, decls)
@@ -295,8 +342,15 @@ class QASMParser:
                         parts = [var_re.sub(str(i), body)
                                  for i in range(start_v, end_v + 1)]
                         replacement = ' '.join(parts)
+                        resolved = True
+                if not resolved and self.strict:
+                    raise self._unsupported("'for' loop with bounds that cannot be resolved",
+                                            header)
+            elif self.strict and keyword in ('if', 'while', 'def'):
+                raise self._unsupported(f"'{keyword}' block", header)
             # unresolved `for`, and all `if`/`while`/`def` blocks, collapse
             # to '' (replacement stays empty) — stripped, not corrupting.
+            # (Strict mode raised above instead of reaching this point.)
             s = s[:m.start()] + replacement + s[close_brace + 1:]
         return s
 
@@ -389,6 +443,8 @@ class QASMParser:
         n_qubits = 0
         n_cbits  = 0
         ops: List[Dict] = []
+        reg_ranges: Dict[str, Tuple[int, int]] = {}   # qreg name -> (first qubit, size)
+        measured: set = set()                         # qubits already measured
 
         # ── strip comments ───────────────────────────────────────────
         cleaned = self._RE_BLOCK_CMT.sub(' ', qasm_str)
@@ -413,7 +469,35 @@ class QASMParser:
 
             # first token (before any space or '(') for keyword detection
             first_token = re.split(r'[\s(]', instr)[0].lower()
-            if first_token in self._SKIP:
+
+            # ── harmless statements: no effect on the quantum state ──
+            if first_token in ('openqasm', 'include', 'barrier', 'gate'):
+                continue
+            # `int n = 3;` / `const int n = 3;` only feed the `for` unrolling
+            if first_token in ('int', 'const') and self._RE_INT_DECL.match(instr + ';'):
+                continue
+
+            # ── measurement: QASM 2 `measure q -> c`, QASM 3 `b = measure q`
+            mm = self._RE_MEASURE_ASSIGN.match(instr) or self._RE_MEASURE_ARROW.match(instr)
+            if mm:
+                if self.strict:
+                    for tok in mm.group(1).split(','):
+                        tok = tok.strip()
+                        if tok in reg_ranges:
+                            start, size = reg_ranges[tok]
+                            measured.update(range(start, start + size))
+                        else:
+                            measured.update(self._resolve_qubits(tok, qubit_map))
+                continue
+
+            # ── constructs that change the state or the control flow ──
+            if first_token in ('reset', 'if', 'while', 'for', 'def', 'gphase'):
+                if self.strict:
+                    raise self._unsupported(f"'{first_token}'", instr)
+                continue
+            if self._RE_ASSIGN.match(instr):
+                if self.strict:
+                    raise self._unsupported("classical assignment", instr)
                 continue
 
             # ── qreg (QASM 2.0) ─────────────────────────────────────
@@ -423,6 +507,7 @@ class QASMParser:
                 for i in range(sz):
                     qubit_map[f'{reg_name}[{i}]'] = n_qubits + i
                 qubit_map[reg_name] = n_qubits   # bare name → first qubit
+                reg_ranges[reg_name] = (n_qubits, sz)
                 n_qubits += sz
                 continue
 
@@ -444,6 +529,7 @@ class QASMParser:
                 for i in range(sz):
                     qubit_map[f'{reg_name}[{i}]'] = n_qubits + i
                 qubit_map[reg_name] = n_qubits
+                reg_ranges[reg_name] = (n_qubits, sz)
                 n_qubits += sz
                 continue
 
@@ -460,7 +546,14 @@ class QASMParser:
 
             # ── gate application ─────────────────────────────────────
             op = self._parse_gate(instr, qubit_map)
+            if op is None and self.strict:
+                raise self._unsupported("statement that cannot be parsed", instr)
             if op is not None:
+                if self.strict and measured and measured.intersection(op['qubits']):
+                    q_hit = sorted(measured.intersection(op['qubits']))[0]
+                    raise self._unsupported(
+                        f"mid-circuit measurement: qubit {q_hit} is measured and "
+                        f"then acted on by '{op['name']}'", instr)
                 if op['name'] in self._SINGLE_QUBIT_GATES and len(op['qubits']) > 1:
                     # range syntax on an inherently single-qubit gate
                     # (e.g. `h q[0:3]`) — expand into one op per qubit.
@@ -666,6 +759,9 @@ class QASMParser:
                     key = f'{base}[{i}]'
                     if key in qmap:
                         out.append(qmap[key])
+                    elif self.strict:
+                        raise self._unsupported(
+                            f"qubit '{key}' is outside a declared register", tok)
                 continue
 
             # ── direct map lookup ─────────────────────────────────────
@@ -681,6 +777,12 @@ class QASMParser:
                 if key in qmap:
                     out.append(qmap[key])
                     continue
+                if self.strict and any('[' not in k for k in qmap):
+                    # at least one register is declared, so this one is
+                    # either undeclared or indexed past its size
+                    what = (f"qubit '{tok}' is outside a declared register"
+                            if base in qmap else f"register '{base}' is not declared")
+                    raise self._unsupported(what, tok)
                 # index not in map — try numeric fallback
                 out.append(int(bracket.group(1)))
                 continue

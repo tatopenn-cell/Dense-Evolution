@@ -128,7 +128,7 @@ class TestQASMForLoop:
 
     def test_if_block_does_not_corrupt_following_statement(self):
         qasm = 'qreg q[2]; if (c==1) { x q[0]; } h q[1];'
-        circ = QASMParser().parse(qasm)
+        circ = QASMParser(strict=False).parse(qasm)
         assert len(circ.ops) == 1
         assert circ.ops[0] == {'type': 'gate', 'name': 'h', 'qubits': [1], 'params': []}
 
@@ -159,7 +159,7 @@ class TestQASMForLoop:
         for int i in [0:n] { h q[i]; }
         cx q[0], q[1];
         '''
-        circ = QASMParser().parse(qasm)
+        circ = QASMParser(strict=False).parse(qasm)
         assert [op['name'] for op in circ.ops] == ['cx']
         assert circ.ops[0]['qubits'] == [0, 1]
 
@@ -172,12 +172,12 @@ class TestQASMForLoop:
         for int i in [0:n] { h q[i]; }
         cx q[0], q[1];
         '''
-        circ = QASMParser().parse(qasm_with_loop)
+        circ = QASMParser(strict=False).parse(qasm_with_loop)
         sim3.run_circuit(circ.to_tuples())
         p_with_loop = probs(sim3)
 
         ref = DenseSVSimulator(n_qubits=3, use_float32=False)
-        ref_circ = QASMParser().parse('qreg q[3]; cx q[0], q[1];')
+        ref_circ = QASMParser(strict=False).parse('qreg q[3]; cx q[0], q[1];')
         ref.run_circuit(ref_circ.to_tuples())
         p_ref = probs(ref)
 
@@ -185,7 +185,7 @@ class TestQASMForLoop:
 
     def test_while_block_does_not_corrupt_following_statement(self):
         qasm = 'qreg q[2]; while (c==1) { x q[0]; } h q[1];'
-        circ = QASMParser().parse(qasm)
+        circ = QASMParser(strict=False).parse(qasm)
         assert len(circ.ops) == 1
         assert circ.ops[0] == {'type': 'gate', 'name': 'h', 'qubits': [1], 'params': []}
 
@@ -202,7 +202,7 @@ class TestQASMForLoop:
         while (c==1) { z q[0]; }
         cx q[0], q[2];
         '''
-        circ = QASMParser().parse(qasm)
+        circ = QASMParser(strict=False).parse(qasm)
         assert [op['name'] for op in circ.ops] == ['h', 'x', 'y', 'cx']
         assert [op['qubits'] for op in circ.ops] == [[0], [1], [2], [0, 2]]
 
@@ -219,7 +219,7 @@ class TestQASMForLoop:
         if (some_undeclared_condition) { x q[2]; }
         cx q[0], q[1];
         '''
-        circ = QASMParser().parse(qasm)
+        circ = QASMParser(strict=False).parse(qasm)
         assert [op['name'] for op in circ.ops] == ['h', 'h', 'cx']
         assert [op['qubits'] for op in circ.ops] == [[0], [1], [0, 1]]
 
@@ -265,7 +265,7 @@ class TestQASMParserValidateAndEdgeCases:
         # 'rx(0.5 q[0];' -- missing closing paren -- must be skipped
         # (returns None internally, no op emitted), not raise.
         qasm = 'OPENQASM 2.0; include "qelib1.inc"; qreg q[2]; rx(0.5 q[0]; h q[1];'
-        circ = QASMParser().parse(qasm)
+        circ = QASMParser(strict=False).parse(qasm)
         assert [op['name'] for op in circ.ops] == ['h']
 
     def test_unbalanced_braces_in_for_loop_bail_out(self):
@@ -278,7 +278,7 @@ class TestQASMParserValidateAndEdgeCases:
         for int i in [0:1] { h q[i];
         cx q[0], q[1];
         '''
-        circ = QASMParser().parse(qasm)  # must not hang/raise
+        circ = QASMParser(strict=False).parse(qasm)  # must not hang/raise
         assert isinstance(circ.ops, list)
 
     def test_multi_parameter_gate_comma_split(self):
@@ -295,7 +295,7 @@ class TestQASMParserValidateAndEdgeCases:
         # index rather than being dropped (BUG FIX 7's documented gate,
         # only for tokens with no letters).
         qasm = 'OPENQASM 2.0; include "qelib1.inc"; qreg q[2]; h q[5];'
-        circ = QASMParser().parse(qasm)
+        circ = QASMParser(strict=False).parse(qasm)
         assert circ.ops[0]['qubits'] == [5]
 
 
@@ -380,8 +380,12 @@ class TestParserEvalSecurity:
         qasm = ('OPENQASM 3.0; qubit[1] q; '
                 'for int i in [0:().__class__.__bases__[0].__subclasses__().__len__()] '
                 '{ x q[0]; }')
-        circ = QASMParser().parse(qasm)
+        # the exploit expression is never evaluated: lenient mode strips the
+        # loop (no ops), strict mode refuses it with an explicit error
+        circ = QASMParser(strict=False).parse(qasm)
         assert circ.ops == []
+        with pytest.raises(NotImplementedError, match='cannot be resolved'):
+            QASMParser().parse(qasm)
 
     @pytest.mark.parametrize('expr,expected', [
         ('pi', np.pi), ('pi/2', np.pi / 2), ('-pi/4', -np.pi / 4),
