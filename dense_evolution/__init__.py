@@ -3,7 +3,7 @@ Dense-Evolution
 High-performance quantum statevector simulator optimized for NISQ circuits.
 """
 from .backends.statevector import DenseSVSimulator
-from .circuits.parser import QASMParser, QASMCircuit
+from .circuits.parser import QASMParser, QASMCircuit, QASMUnsupportedError
 from .circuits.compiler import QuantumTranspiler
 from .noise import (NoiseModel, NoiseSpec, global_depolarizing_channel, amplitude_damping_channel,
                      phaseflip_channel_exact, cosmic_ray_burst_profile, oscillating_p_eff,
@@ -28,6 +28,7 @@ from .interop import (
 )
 from .solvers.autodiff import circuit_to_energy_fn
 from .backends.mps import MPSSimulator
+from .backends.bitphase import BitPhaseSimulator, BitPhaseModelError
 from .mitigation.zne import (richardson_extrapolate, richardson_amplification_factor,
                           zero_noise_extrapolation, polynomial_extrapolate,
                           bounded_exponential_extrapolate,
@@ -80,9 +81,9 @@ __all__ = [
     # Precision -- process-wide JAX config, set explicitly (see config.py)
     "set_precision",
     # Backends -- the compute engines
-    "DenseSVSimulator", "MPSSimulator",
+    "DenseSVSimulator", "MPSSimulator", "BitPhaseSimulator", "BitPhaseModelError",
     # Circuits -- representation, parsing, compilation
-    "QASMParser", "QASMCircuit", "QuantumTranspiler",
+    "QASMParser", "QASMCircuit", "QASMUnsupportedError", "QuantumTranspiler",
     "NoiseModel", "NoiseSpec", "QuantumHardwareRegistry",
     "GATES", "PARAMETRIC_GATES", "GATE_IDS",
     "entangling_layer", "qft",

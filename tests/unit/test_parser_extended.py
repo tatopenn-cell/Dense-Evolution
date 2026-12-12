@@ -128,6 +128,15 @@ class TestClassicalControl:
         assert [o['qubits'] for o in circ.ops] == [[0], [1]]
         assert all(o['cond'] == [(0, 1)] for o in circ.ops)
 
+    def test_block_that_rewrites_its_own_condition_bit_is_refused(self):
+        with pytest.raises(QASMUnsupportedError, match="writes its own condition bit"):
+            parse(H3 + "qubit[1] q; bit[1] b; if (b[0]) { b[0] = !b[0]; x q[0]; }")
+
+    def test_last_statement_may_rewrite_the_condition_bit(self):
+        circ = parse(H3 + "qubit[1] q; bit[1] b; if (b[0]) { x q[0]; b[0] = !b[0]; }")
+        assert [o['type'] for o in circ.ops] == ['gate', 'cassign']
+        assert all(o['cond'] == [(0, 1)] for o in circ.ops)
+
     @pytest.mark.parametrize("src, fragment", [
         ("qubit[1] q; bit[2] b; if (b[0] && b[1]) x q[0];", "condition"),
         ("qubit[1] q; bit[1] b; if (z[0]) x q[0];", "condition"),

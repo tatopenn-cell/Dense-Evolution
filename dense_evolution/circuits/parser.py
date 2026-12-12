@@ -143,6 +143,11 @@ class QASMParser:
     'measure', 'reset', 'gphase', 'cassign' and a 'cond' list on the ops
     they guard (see `QASMCircuit`). `while`, `def`, a `for` with
     unresolvable bounds and any other classical expression still raise.
+
+    A circuit built this way is not a state-vector circuit: run it with
+    `dense_evolution.BitPhaseSimulator` when it is made of basis-state
+    permutations, diagonal gates and measurements (36-qubit reversible
+    arithmetic included); `to_tuples()` refuses it.
     """
 
     def __init__(self, strict: bool = True, extended: bool = False):
@@ -431,7 +436,7 @@ class QASMParser:
         definitions. Anything else is returned unchanged.
         """
         instr = re.sub(r'\s+', ' ', instr).strip()
-        head = re.split(r'[\s(]', instr, 1)[0].lower()
+        head = re.split(r'[\s(]', instr, maxsplit=1)[0].lower()
         if head not in defs:
             return [instr]
         if depth > 64:
@@ -492,6 +497,7 @@ class QASMParser:
         creg_ranges: Dict[str, Tuple[int, int]] = {}  # creg name -> (first cbit, size)
         measured: set = set()                         # qubits already measured
         cond_stack: List[List[Tuple[int, int]]] = []  # open `if` conditions (extended mode)
+        block_starts: List[Tuple[set, int]] = []      # (condition bits, first op index) per open `if`
 
         # ── strip comments ───────────────────────────────────────────
         cleaned = self._RE_BLOCK_CMT.sub(' ', qasm_str)
@@ -531,11 +537,23 @@ class QASMParser:
             if self.extended and first_token == '__push__':
                 cond_stack.append(self._parse_condition(
                     instr[instr.index('(') + 1:instr.rindex(')')], cbit_map, creg_ranges))
+                block_starts.append(({c for c, _ in cond_stack[-1]}, len(ops)))
                 continue
             if self.extended and first_token == '__pop__':
                 if not cond_stack:
                     raise self._unsupported("unbalanced 'if' block", instr)
                 cond_stack.pop()
+                bits, start = block_starts.pop()
+                # An `if` tests its bit once, on entry; the IR re-tests it on
+                # every guarded op. The two agree unless the block rewrites
+                # its own condition bit and keeps going, so refuse that.
+                for o in ops[start:-1]:
+                    w = o.get('cbit') if o['type'] == 'measure' else (
+                        o.get('target') if o['type'] == 'cassign' else None)
+                    if w is not None and w in bits:
+                        raise self._unsupported(
+                            f"'if' block writes its own condition bit {w} before its last "
+                            "statement (the condition is tested once on entry)", instr)
                 continue
             cond = [c for lst in cond_stack for c in lst]
 
@@ -772,37 +790,50 @@ class QASMParser:
             return [(start + i, (val >> i) & 1) for i in range(size)]
         raise self._unsupported("condition that is not a classical bit or register test", t)
 
+    _RE_ELSE = re.compile(r'\s*else\b')
+
     def _lower_ifs(self, s: str) -> str:
         """Rewrite every `if (cond) stmt;` and `if (cond) { ... }` as
         `__PUSH__(cond); ... __POP__;`, which parse() turns into a 'cond' list
         on the guarded ops. Runs before `for` unrolling, so a loop variable
-        inside a condition is substituted with the rest of the loop body."""
+        inside a condition is substituted with the rest of the loop body.
+
+        One left-to-right pass over the text: the part already rewritten is
+        never scanned again (a restart after every `if` made this quadratic,
+        97 s on a 36,000-statement circuit). Nested `if`s are handled by
+        recursing into the guarded body."""
+        out: List[str] = []
+        pos, n = 0, len(s)
         while True:
-            m = self._RE_IF_HEAD.search(s)
+            m = self._RE_IF_HEAD.search(s, pos)
             if not m:
-                return s
+                out.append(s[pos:])
+                return ''.join(out)
+            out.append(s[pos:m.start()])
+            clip = s[m.start():m.start() + 80]
             depth, i = 1, m.end()
-            while i < len(s) and depth:
+            while i < n and depth:
                 depth += (s[i] == '(') - (s[i] == ')')
                 i += 1
             if depth:
-                raise self._unsupported("unbalanced parentheses in 'if'", s[m.start():m.start() + 80])
+                raise self._unsupported("unbalanced parentheses in 'if'", clip)
             cond = s[m.end():i - 1]
-            rest = s[i:]
-            k = len(rest) - len(rest.lstrip())
-            if rest[k:k + 1] == '{':
-                close = self._find_matching_brace(rest, k)
+            k = i
+            while k < n and s[k].isspace():
+                k += 1
+            if k < n and s[k] == '{':
+                close = self._find_matching_brace(s, k)
                 if close is None:
-                    raise self._unsupported("unbalanced braces in 'if' block", s[m.start():m.start() + 80])
-                body, tail = rest[k + 1:close], rest[close + 1:]
+                    raise self._unsupported("unbalanced braces in 'if' block", clip)
+                body, pos = s[k + 1:close], close + 1
             else:
-                semi = rest.find(';', k)
+                semi = s.find(';', k)
                 if semi < 0:
-                    raise self._unsupported("'if' without a statement", s[m.start():m.start() + 80])
-                body, tail = rest[k:semi + 1], rest[semi + 1:]
-            if re.match(r'\s*else\b', tail):
-                raise self._unsupported("'else' branch", s[m.start():m.start() + 80])
-            s = s[:m.start()] + f"__PUSH__({cond}); {body} ; __POP__; " + tail
+                    raise self._unsupported("'if' without a statement", clip)
+                body, pos = s[k:semi + 1], semi + 1
+            if self._RE_ELSE.match(s, pos):
+                raise self._unsupported("'else' branch", clip)
+            out.append(f"__PUSH__({cond}); {self._lower_ifs(body)} ; __POP__; ")
 
     # ────────────────────────────────────────────────────────────────
     # Private helpers
