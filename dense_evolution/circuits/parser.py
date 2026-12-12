@@ -19,11 +19,26 @@ class QASMCircuit:
     ----------
     n_qubits : total qubit count declared in qreg / qubit statements
     n_cbits  : total classical bit count declared in creg / bit statements
-    ops      : list of gate dicts — each dict has keys:
-                 'type'   : 'gate'
-                 'name'   : lowercase gate name (aliases resolved)
-                 'qubits' : list[int]  — absolute qubit indices
-                 'params' : list[float] — evaluated rotation angles
+    ops      : list of op dicts. Every op has a 'type' key:
+
+                 'gate'    unitary gate: 'name' (lowercase, aliases resolved),
+                           'qubits' (list[int], absolute indices), 'params'
+                           (list[float], evaluated rotation angles)
+                 'measure' Z-basis measurement: 'qubit', 'cbit' (the classical
+                           bit that stores the result, or None if discarded)
+                 'reset'   reset a qubit to |0>: 'qubit'
+                 'gphase'  global phase exp(i * params[0]): 'params'
+                 'cassign' classical bit assignment: 'target' (cbit), 'op' in
+                           {'not', 'copy', 'set'}, 'source' (cbit, for 'not'
+                           and 'copy'), 'value' (0 or 1, for 'set')
+
+                 Any op may also carry 'cond': a list of (cbit, value) pairs;
+                 the op runs only if every listed classical bit currently
+                 holds that value. The key is absent on unconditional ops.
+
+                 Only ``QASMParser(extended=True)`` produces ops other than
+                 unconditional 'gate' ops. `to_tuples()` and iteration refuse
+                 a circuit that has any (see `is_unitary`).
     """
     n_qubits: int = 0
     n_cbits:  int = 0
@@ -44,9 +59,22 @@ class QASMCircuit:
         """
         out = []
         for op in self.ops:
+            if op.get('type', 'gate') != 'gate' or op.get('cond'):
+                kind = op.get('type', 'gate')
+                raise QASMUnsupportedError(
+                    f"to_tuples(): the circuit has a "
+                    f"{'conditional ' if op.get('cond') else ''}'{kind}' op, which the "
+                    "tuple format of the state-vector simulators cannot express. "
+                    "Check `is_unitary` first, or iterate over `.ops`.")
             row = (op['name'],) + tuple(op['qubits']) + tuple(op['params'])
             out.append(row)
         return out
+
+    @property
+    def is_unitary(self) -> bool:
+        """True when every op is an unconditional gate."""
+        return all(op.get('type', 'gate') == 'gate' and not op.get('cond')
+                   for op in self.ops)
 
     def __iter__(self):
         """Duck-type as an iterable of the same tuples to_tuples() returns,
@@ -59,6 +87,15 @@ class QASMCircuit:
         handed a QASMCircuit straight from QASMParser().parse(), instead of
         circuit.to_tuples()."""
         return iter(self.to_tuples())
+
+
+class QASMUnsupportedError(NotImplementedError):
+    """A QASM construct the state-vector simulators cannot execute.
+
+    Raised by `QASMParser` in strict mode (the default) instead of dropping
+    the construct: a circuit that silently loses a `measure`, `reset`, `if`
+    or `gphase` would run as a different, partial circuit with no signal.
+    """
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -80,7 +117,53 @@ class QASMParser:
     - Range syntax  q[0:3]  expanded to individual qubits
     - Bare register name (no index) resolved to qubit 0 of that register
     - Silent fallback (0.0) for unparseable parameter expressions
+
+    Strict mode (default, ``strict=True``)
+    --------------------------------------
+    The parser raises `QASMUnsupportedError` (a `NotImplementedError`) for
+    every construct it cannot execute, instead of dropping it:
+    `reset`; `if` (statement or block); `while`; `def`; a `for` loop whose
+    bounds cannot be resolved; `gphase`; classical assignments such as
+    `b[0] = !b[0]`; a `measure` that is followed by a gate on the measured
+    qubit (a mid-circuit measurement); an index outside a declared register
+    or a register that was never declared; any statement it cannot parse.
+    A `measure` after which the measured qubit is never touched again (the
+    usual final measurement) does not change the state vector and is
+    accepted. ``QASMParser(strict=False)`` keeps the previous lenient
+    behaviour.
+
+    Extended mode (``extended=True``)
+    ---------------------------------
+    Builds the full intermediate representation instead of raising:
+    `measure` (``measure q -> c``, ``b[0] = measure q[0]``, bare register
+    broadcast), `reset`, `gphase(angle)`, classical assignments
+    (``b[k] = !b[j]``, ``b[k] = b[j]``, ``b[k] = 0|1``) and classical
+    control (``if (b[k]) stmt;``, ``if (b[k]) { ... }`` nested, ``if (!b[k])``,
+    ``if (b[k] == 0|1)``, QASM 2 ``if (creg == n)``) become ops of type
+    'measure', 'reset', 'gphase', 'cassign' and a 'cond' list on the ops
+    they guard (see `QASMCircuit`). `while`, `def`, a `for` with
+    unresolvable bounds and any other classical expression still raise.
+
+    A circuit built this way is not a state-vector circuit: run it with
+    `dense_evolution.BitPhaseSimulator` when it is made of basis-state
+    permutations, diagonal gates and measurements (36-qubit reversible
+    arithmetic included); `to_tuples()` refuses it.
     """
+
+    def __init__(self, strict: bool = True, extended: bool = False):
+        self.strict = strict
+        self.extended = extended
+
+    def _unsupported(self, what: str, stmt: str = '') -> 'QASMUnsupportedError':
+        """Build the strict-mode error; the statement is clipped to 80 chars."""
+        stmt = re.sub(r'\s+', ' ', stmt).strip()
+        if len(stmt) > 80:
+            stmt = stmt[:77] + '...'
+        suffix = f": '{stmt}'" if stmt else ''
+        return QASMUnsupportedError(
+            f"unsupported QASM construct ({what}){suffix}. "
+            "Use QASMParser(strict=False) to drop it silently (the circuit "
+            "then runs without it).")
 
     # ── compiled regexes ────────────────────────────────────────────
     _RE_BLOCK_CMT  = re.compile(r'/\*.*?\*/', re.DOTALL)
@@ -92,6 +175,16 @@ class QASMParser:
     _RE_QREG3      = re.compile(r'^qubit(?:\s*\[(\d+)\])?\s+([a-zA-Z_]\w*)')
     _RE_CREG3      = re.compile(r'^bit(?:\s*\[(\d+)\])?\s+([a-zA-Z_]\w*)')
     _RE_GATE_HEAD  = re.compile(r'^([a-zA-Z_]\w*)(?:\((.*)\))?$')
+    # `b[0] = measure q[0]` (QASM 3) and `measure q[0] -> c[0]` (QASM 2/3)
+    _RE_MEASURE_ASSIGN = re.compile(
+        r'^([a-zA-Z_]\w*(?:\[[^\]]*\])?)\s*=\s*measure\s+(.+)$', re.IGNORECASE)
+    _RE_MEASURE_ARROW  = re.compile(r'^measure\s+(.+?)\s*(?:->\s*(.+))?$', re.IGNORECASE)
+    _RE_IF_HEAD        = re.compile(r'\bif\b\s*\(')
+    _RE_RESET          = re.compile(r'^reset\s+(.+)$', re.IGNORECASE)
+    _RE_GPHASE         = re.compile(r'^gphase\s*\((.*)\)$', re.IGNORECASE)
+    _RE_CASSIGN        = re.compile(r'^([a-zA-Z_]\w*\[\d+\])\s*=\s*(.+)$')
+    # any other classical assignment: `b[0] = !b[0]`, `x = 3`, ...
+    _RE_ASSIGN         = re.compile(r'^[a-zA-Z_]\w*(?:\[[^\]]*\])?\s*[-+*/^&|]?=')
 
     # QASM 3.0 `for <type> <var> in [start:end] {` — range is INCLUSIVE
     # of `end` per the OpenQASM 3 spec (unlike this parser's own q[a:b]
@@ -278,6 +371,9 @@ class QASMParser:
             open_brace = m.end() - 1
             close_brace = self._find_matching_brace(s, open_brace)
             if close_brace is None:
+                if self.strict:
+                    raise self._unsupported(f"unbalanced braces in '{keyword}' block",
+                                            s[m.start():m.start() + 80])
                 # Unbalanced braces — bail out rather than loop forever;
                 # leftover text falls through to the existing _SKIP path.
                 break
@@ -286,6 +382,7 @@ class QASMParser:
             replacement = ''
             if keyword == 'for':
                 fm = self._RE_FOR_HEAD.search(header + '{')
+                resolved = False
                 if fm:
                     var, start_e, end_e = fm.group(1), fm.group(2), fm.group(3)
                     start_v = self._resolve_int_expr(start_e, decls)
@@ -295,8 +392,15 @@ class QASMParser:
                         parts = [var_re.sub(str(i), body)
                                  for i in range(start_v, end_v + 1)]
                         replacement = ' '.join(parts)
+                        resolved = True
+                if not resolved and self.strict:
+                    raise self._unsupported("'for' loop with bounds that cannot be resolved",
+                                            header)
+            elif self.strict and keyword in ('if', 'while', 'def'):
+                raise self._unsupported(f"'{keyword}' block", header)
             # unresolved `for`, and all `if`/`while`/`def` blocks, collapse
             # to '' (replacement stays empty) — stripped, not corrupting.
+            # (Strict mode raised above instead of reaching this point.)
             s = s[:m.start()] + replacement + s[close_brace + 1:]
         return s
 
@@ -332,7 +436,7 @@ class QASMParser:
         definitions. Anything else is returned unchanged.
         """
         instr = re.sub(r'\s+', ' ', instr).strip()
-        head = re.split(r'[\s(]', instr, 1)[0].lower()
+        head = re.split(r'[\s(]', instr, maxsplit=1)[0].lower()
         if head not in defs:
             return [instr]
         if depth > 64:
@@ -389,6 +493,11 @@ class QASMParser:
         n_qubits = 0
         n_cbits  = 0
         ops: List[Dict] = []
+        reg_ranges: Dict[str, Tuple[int, int]] = {}   # qreg name -> (first qubit, size)
+        creg_ranges: Dict[str, Tuple[int, int]] = {}  # creg name -> (first cbit, size)
+        measured: set = set()                         # qubits already measured
+        cond_stack: List[List[Tuple[int, int]]] = []  # open `if` conditions (extended mode)
+        block_starts: List[Tuple[set, int]] = []      # (condition bits, first op index) per open `if`
 
         # ── strip comments ───────────────────────────────────────────
         cleaned = self._RE_BLOCK_CMT.sub(' ', qasm_str)
@@ -399,6 +508,8 @@ class QASMParser:
         # not single ';'-terminated statements, and left alone they corrupt
         # whatever real statement follows them on the same line.
         cleaned, gate_defs = self._extract_gate_definitions(cleaned)
+        if self.extended:
+            cleaned = self._lower_ifs(cleaned)
         cleaned = self._process_block_constructs(cleaned)
 
         # ── split into statements ─────────────────────────────────────
@@ -413,7 +524,77 @@ class QASMParser:
 
             # first token (before any space or '(') for keyword detection
             first_token = re.split(r'[\s(]', instr)[0].lower()
-            if first_token in self._SKIP:
+
+            # ── harmless statements: no effect on the quantum state ──
+            if first_token in ('openqasm', 'include', 'barrier', 'gate'):
+                continue
+            # `int n = 3;` / `const int n = 3;` only feed the `for` unrolling
+            if first_token in ('int', 'const') and self._RE_INT_DECL.match(instr + ';'):
+                continue
+
+            # ── classical control (extended mode): `if` was lowered to a
+            #    __PUSH__(cond) ... __POP__ pair around the guarded statements
+            if self.extended and first_token == '__push__':
+                cond_stack.append(self._parse_condition(
+                    instr[instr.index('(') + 1:instr.rindex(')')], cbit_map, creg_ranges))
+                block_starts.append(({c for c, _ in cond_stack[-1]}, len(ops)))
+                continue
+            if self.extended and first_token == '__pop__':
+                if not cond_stack:
+                    raise self._unsupported("unbalanced 'if' block", instr)
+                cond_stack.pop()
+                bits, start = block_starts.pop()
+                # An `if` tests its bit once, on entry; the IR re-tests it on
+                # every guarded op. The two agree unless the block rewrites
+                # its own condition bit and keeps going, so refuse that.
+                for o in ops[start:-1]:
+                    w = o.get('cbit') if o['type'] == 'measure' else (
+                        o.get('target') if o['type'] == 'cassign' else None)
+                    if w is not None and w in bits:
+                        raise self._unsupported(
+                            f"'if' block writes its own condition bit {w} before its last "
+                            "statement (the condition is tested once on entry)", instr)
+                continue
+            cond = [c for lst in cond_stack for c in lst]
+
+            def _emit(new_ops):
+                for o in new_ops:
+                    if cond:
+                        o['cond'] = list(cond)
+                    ops.append(o)
+
+            # ── measurement: QASM 2 `measure q -> c`, QASM 3 `b = measure q`
+            sm = self._split_measure(instr)
+            if sm is not None:
+                if self.extended:
+                    _emit(self._measure_ops(sm[0], sm[1], qubit_map, reg_ranges,
+                                            cbit_map, creg_ranges, instr))
+                elif self.strict:
+                    for tok in sm[0].split(','):
+                        tok = tok.strip()
+                        if tok in reg_ranges:
+                            start, size = reg_ranges[tok]
+                            measured.update(range(start, start + size))
+                        else:
+                            measured.update(self._resolve_qubits(tok, qubit_map))
+                continue
+
+            # ── reset / gphase / classical assignment (extended mode) ─
+            if self.extended:
+                ext = self._extended_statement(instr, first_token, qubit_map, reg_ranges,
+                                               cbit_map, creg_ranges)
+                if ext is not None:
+                    _emit(ext)
+                    continue
+
+            # ── constructs that change the state or the control flow ──
+            if first_token in ('reset', 'if', 'while', 'for', 'def', 'gphase'):
+                if self.strict:
+                    raise self._unsupported(f"'{first_token}'", instr)
+                continue
+            if self._RE_ASSIGN.match(instr):
+                if self.strict:
+                    raise self._unsupported("classical assignment", instr)
                 continue
 
             # ── qreg (QASM 2.0) ─────────────────────────────────────
@@ -423,6 +604,7 @@ class QASMParser:
                 for i in range(sz):
                     qubit_map[f'{reg_name}[{i}]'] = n_qubits + i
                 qubit_map[reg_name] = n_qubits   # bare name → first qubit
+                reg_ranges[reg_name] = (n_qubits, sz)
                 n_qubits += sz
                 continue
 
@@ -433,6 +615,7 @@ class QASMParser:
                 for i in range(sz):
                     cbit_map[f'{reg_name}[{i}]'] = n_cbits + i
                 cbit_map[reg_name] = n_cbits
+                creg_ranges[reg_name] = (n_cbits, sz)
                 n_cbits += sz
                 continue
 
@@ -444,6 +627,7 @@ class QASMParser:
                 for i in range(sz):
                     qubit_map[f'{reg_name}[{i}]'] = n_qubits + i
                 qubit_map[reg_name] = n_qubits
+                reg_ranges[reg_name] = (n_qubits, sz)
                 n_qubits += sz
                 continue
 
@@ -455,28 +639,39 @@ class QASMParser:
                 for i in range(sz):
                     cbit_map[f'{reg_name}[{i}]'] = n_cbits + i
                 cbit_map[reg_name] = n_cbits
+                creg_ranges[reg_name] = (n_cbits, sz)
                 n_cbits += sz
                 continue
 
             # ── gate application ─────────────────────────────────────
             op = self._parse_gate(instr, qubit_map)
+            if op is None and self.strict:
+                raise self._unsupported("statement that cannot be parsed", instr)
             if op is not None:
+                if (self.strict and not self.extended and measured
+                        and measured.intersection(op['qubits'])):
+                    q_hit = sorted(measured.intersection(op['qubits']))[0]
+                    raise self._unsupported(
+                        f"mid-circuit measurement: qubit {q_hit} is measured and "
+                        f"then acted on by '{op['name']}'", instr)
                 if op['name'] in self._SINGLE_QUBIT_GATES and len(op['qubits']) > 1:
                     # range syntax on an inherently single-qubit gate
                     # (e.g. `h q[0:3]`) — expand into one op per qubit.
                     for q in op['qubits']:
-                        ops.append({
+                        _emit([{
                             'type': op['type'], 'name': op['name'],
                             'qubits': [q], 'params': list(op['params']),
-                        })
+                        }])
                         n_qubits = max(n_qubits, q + 1)
                 else:
-                    ops.append(op)
+                    _emit([op])
                     # update n_qubits from seen qubit indices
                     # (handles circuits without explicit qreg declarations)
                     if op['qubits']:
                         n_qubits = max(n_qubits, max(op['qubits']) + 1)
 
+        if cond_stack:
+            raise self._unsupported("'if' block that is never closed")
         return QASMCircuit(n_qubits, n_cbits, ops)
 
     def validate(self, circ: QASMCircuit) -> Tuple[bool, str]:
@@ -487,12 +682,158 @@ class QASMParser:
             return False, 'No gate operations found in circuit.'
         # check for out-of-range qubit references
         for i, op in enumerate(circ.ops):
-            for q in op.get('qubits', []):
+            kind = op.get('type', 'gate')
+            qs = op.get('qubits', []) if kind == 'gate' else (
+                [op['qubit']] if 'qubit' in op else [])
+            for q in qs:
                 if not (0 <= q < circ.n_qubits):
                     return False, (
-                        f"Gate '{op['name']}' at op[{i}] references "
+                        f"Gate '{op.get('name', kind)}' at op[{i}] references "
                         f"qubit {q} but n_qubits={circ.n_qubits}.")
+            cbits = [op[k] for k in ('cbit', 'target', 'source') if op.get(k) is not None]
+            cbits += [c for c, _ in op.get('cond', [])]
+            for c in cbits:
+                if not (0 <= c < circ.n_cbits):
+                    return False, (
+                        f"Op '{op.get('name', kind)}' at op[{i}] references "
+                        f"classical bit {c} but n_cbits={circ.n_cbits}.")
         return True, 'OK'
+
+    # ────────────────────────────────────────────────────────────────
+    # Extended mode helpers (measure / reset / gphase / cassign / if)
+    # ────────────────────────────────────────────────────────────────
+
+    def _split_measure(self, instr: str) -> Optional[Tuple[str, Optional[str]]]:
+        """(qubit argument, classical target or None) for a measurement
+        statement — `measure q[0] -> c[0]`, `b[0] = measure q[0]`,
+        `measure q` — else None."""
+        m = self._RE_MEASURE_ASSIGN.match(instr)
+        if m:
+            return m.group(2).strip(), m.group(1).strip()
+        m = self._RE_MEASURE_ARROW.match(instr)
+        if m:
+            return m.group(1).strip(), (m.group(2).strip() if m.group(2) else None)
+        return None
+
+    def _qubit_arg(self, tok: str, qubit_map, reg_ranges, stmt: str) -> List[int]:
+        """Qubits named by `tok`: a whole register broadcasts, `q[i]` and
+        `q[a:b]` resolve through the qubit map."""
+        tok = tok.strip()
+        if tok in reg_ranges:
+            start, size = reg_ranges[tok]
+            return list(range(start, start + size))
+        qs = self._resolve_qubits(tok, qubit_map)
+        if not qs:
+            raise self._unsupported(f"qubit argument '{tok}' cannot be resolved", stmt)
+        return qs
+
+    def _cbit_arg(self, tok: str, cbit_map, creg_ranges, stmt: str) -> List[int]:
+        tok = tok.strip()
+        if tok in creg_ranges:
+            start, size = creg_ranges[tok]
+            return list(range(start, start + size))
+        if tok in cbit_map:
+            return [cbit_map[tok]]
+        raise self._unsupported(f"classical bit '{tok}' is not declared", stmt)
+
+    def _measure_ops(self, src, tgt, qubit_map, reg_ranges, cbit_map, creg_ranges, stmt):
+        qs = self._qubit_arg(src, qubit_map, reg_ranges, stmt)
+        cb = [None] * len(qs) if tgt is None else self._cbit_arg(tgt, cbit_map, creg_ranges, stmt)
+        if len(cb) != len(qs):
+            raise self._unsupported(
+                f"measure of {len(qs)} qubits into {len(cb)} classical bits", stmt)
+        return [{'type': 'measure', 'qubit': q, 'cbit': c} for q, c in zip(qs, cb)]
+
+    def _extended_statement(self, instr, first_token, qubit_map, reg_ranges,
+                            cbit_map, creg_ranges) -> Optional[List[Dict]]:
+        """ops for `reset`, `gphase(angle)` and classical assignments, or None
+        when the statement is something else."""
+        m = self._RE_RESET.match(instr)
+        if m:
+            return [{'type': 'reset', 'qubit': q}
+                    for q in self._qubit_arg(m.group(1), qubit_map, reg_ranges, instr)]
+        m = self._RE_GPHASE.match(instr)
+        if m:
+            return [{'type': 'gphase', 'params': [self._eval_param(m.group(1).strip())]}]
+        m = self._RE_CASSIGN.match(instr)
+        if m:
+            target = self._cbit_arg(m.group(1), cbit_map, creg_ranges, instr)[0]
+            rhs = m.group(2).strip()
+            mn = re.fullmatch(r'[!~]\s*([a-zA-Z_]\w*\[\d+\])', rhs)
+            if mn:
+                src = self._cbit_arg(mn.group(1), cbit_map, creg_ranges, instr)[0]
+                return [{'type': 'cassign', 'target': target, 'op': 'not', 'source': src}]
+            if re.fullmatch(r'[a-zA-Z_]\w*\[\d+\]', rhs):
+                src = self._cbit_arg(rhs, cbit_map, creg_ranges, instr)[0]
+                return [{'type': 'cassign', 'target': target, 'op': 'copy', 'source': src}]
+            if rhs.lower() in ('0', '1', 'false', 'true'):
+                return [{'type': 'cassign', 'target': target, 'op': 'set',
+                         'value': 1 if rhs.lower() in ('1', 'true') else 0}]
+            raise self._unsupported("classical expression", instr)
+        return None
+
+    def _parse_condition(self, text: str, cbit_map, creg_ranges) -> List[Tuple[int, int]]:
+        """`b[k]`, `!b[k]`, `b[k] == 0|1`, `creg == n` -> [(cbit, value), ...]."""
+        t = text.strip()
+        m = re.fullmatch(r'[!~]\s*(\w+\[\d+\])', t)
+        if m and m.group(1) in cbit_map:
+            return [(cbit_map[m.group(1)], 0)]
+        m = re.fullmatch(r'(\w+\[\d+\])(?:\s*==\s*([01]))?', t)
+        if m and m.group(1) in cbit_map:
+            return [(cbit_map[m.group(1)], int(m.group(2)) if m.group(2) else 1)]
+        m = re.fullmatch(r'(\w+)\s*==\s*(\d+)', t)
+        if m and m.group(1) in creg_ranges:
+            start, size = creg_ranges[m.group(1)]
+            val = int(m.group(2))
+            if val >> size:
+                raise self._unsupported(f"condition value {val} does not fit {size} bits", t)
+            return [(start + i, (val >> i) & 1) for i in range(size)]
+        raise self._unsupported("condition that is not a classical bit or register test", t)
+
+    _RE_ELSE = re.compile(r'\s*else\b')
+
+    def _lower_ifs(self, s: str) -> str:
+        """Rewrite every `if (cond) stmt;` and `if (cond) { ... }` as
+        `__PUSH__(cond); ... __POP__;`, which parse() turns into a 'cond' list
+        on the guarded ops. Runs before `for` unrolling, so a loop variable
+        inside a condition is substituted with the rest of the loop body.
+
+        One left-to-right pass over the text: the part already rewritten is
+        never scanned again (a restart after every `if` made this quadratic,
+        97 s on a 36,000-statement circuit). Nested `if`s are handled by
+        recursing into the guarded body."""
+        out: List[str] = []
+        pos, n = 0, len(s)
+        while True:
+            m = self._RE_IF_HEAD.search(s, pos)
+            if not m:
+                out.append(s[pos:])
+                return ''.join(out)
+            out.append(s[pos:m.start()])
+            clip = s[m.start():m.start() + 80]
+            depth, i = 1, m.end()
+            while i < n and depth:
+                depth += (s[i] == '(') - (s[i] == ')')
+                i += 1
+            if depth:
+                raise self._unsupported("unbalanced parentheses in 'if'", clip)
+            cond = s[m.end():i - 1]
+            k = i
+            while k < n and s[k].isspace():
+                k += 1
+            if k < n and s[k] == '{':
+                close = self._find_matching_brace(s, k)
+                if close is None:
+                    raise self._unsupported("unbalanced braces in 'if' block", clip)
+                body, pos = s[k + 1:close], close + 1
+            else:
+                semi = s.find(';', k)
+                if semi < 0:
+                    raise self._unsupported("'if' without a statement", clip)
+                body, pos = s[k:semi + 1], semi + 1
+            if self._RE_ELSE.match(s, pos):
+                raise self._unsupported("'else' branch", clip)
+            out.append(f"__PUSH__({cond}); {self._lower_ifs(body)} ; __POP__; ")
 
     # ────────────────────────────────────────────────────────────────
     # Private helpers
@@ -666,6 +1007,9 @@ class QASMParser:
                     key = f'{base}[{i}]'
                     if key in qmap:
                         out.append(qmap[key])
+                    elif self.strict:
+                        raise self._unsupported(
+                            f"qubit '{key}' is outside a declared register", tok)
                 continue
 
             # ── direct map lookup ─────────────────────────────────────
@@ -681,6 +1025,12 @@ class QASMParser:
                 if key in qmap:
                     out.append(qmap[key])
                     continue
+                if self.strict and any('[' not in k for k in qmap):
+                    # at least one register is declared, so this one is
+                    # either undeclared or indexed past its size
+                    what = (f"qubit '{tok}' is outside a declared register"
+                            if base in qmap else f"register '{base}' is not declared")
+                    raise self._unsupported(what, tok)
                 # index not in map — try numeric fallback
                 out.append(int(bracket.group(1)))
                 continue
