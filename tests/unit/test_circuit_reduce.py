@@ -1,15 +1,17 @@
 """
 Tests for dense_evolution/circuits/reduce.py: provable cancellation of
 inverse pairs, empirical deletion with a user check, the BitPhaseSimulator
-equivalence check, and the OpenQASM 3 export.
+equivalence check, the profile of the executed Toffoli cost, and the OpenQASM 3
+export.
 """
 import numpy as np
 import pytest
 
-from dense_evolution import (BitPhaseSimulator, QASMCircuit, QASMParser, cancel_inverse_pairs,
-                             circuit_to_qasm3, equivalence_check, exhaustive_equivalence,
-                             gate_counts, greedy_delete, reduce_with_counterexamples,
-                             toffoli_count)
+from dense_evolution import (BitPhaseModelError, BitPhaseSimulator, QASMCircuit, QASMParser,
+                             ToffoliProfile, cancel_inverse_pairs, circuit_to_qasm3,
+                             equivalence_check, exhaustive_equivalence, gate_counts,
+                             greedy_delete, reduce_with_counterexamples, toffoli_count,
+                             toffoli_profile)
 
 H3 = 'OPENQASM 3.0; include "stdgates.inc"; '
 
@@ -247,3 +249,74 @@ class TestExhaustiveEquivalenceAndCounterexamples:
         with pytest.raises(RuntimeError, match="1 rounds"):
             reduce_with_counterexamples(self.circ, 4, 0, self.load, [0, 1, 2, 4], self.exh,
                                         kinds=('ccx',), max_rounds=1)
+
+
+class TestToffoliProfile:
+    CLASSES = ("ccx q[0], q[1], q[2]; b[0] = measure q[0]; if (b[0]) ccx q[1], q[2], q[3]; "
+               "b[1] = measure q[4]; if (b[1]) ccx q[0], q[1], q[4];")
+
+    def setup_method(self):
+        self.load = lambda sim, v: sim.write_register([0, 1, 2], v)
+        self.all8 = [np.arange(8)]
+
+    def profile(self, body, nq=5, nb=2, batches=None, seed=0):
+        circ = circuit(body, nq, nb)
+        return circ, toffoli_profile(circ, nq, nb, self.load, batches or self.all8, seed=seed)
+
+    def test_always_conditional_and_dead_gates_are_told_apart(self):
+        circ, prof = self.profile(self.CLASSES)
+        assert isinstance(prof, ToffoliProfile)
+        assert prof.n_inputs == 8 and prof.static_count == 3
+        assert prof.op_index.tolist() == [0, 2, 4] and prof.names == ['ccx'] * 3
+        assert prof.executed.tolist() == [8, 4, 0]
+        assert prof.weight.tolist() == [1.0, 0.5, 0.0]
+        assert prof.always.tolist() == [0] and prof.conditional.tolist() == [1]
+        assert prof.dead.tolist() == [2]
+        assert prof.expected_per_shot == 1.5
+
+    def test_summary_classes_add_up_to_the_static_count(self):
+        _, prof = self.profile(self.CLASSES)
+        s = prof.summary()
+        assert s == {'n_inputs': 8, 'static': 3, 'expected_per_shot': 1.5, 'always': 1,
+                     'always_weight': 1.0, 'conditional': 1, 'conditional_weight': 0.5, 'dead': 1}
+        assert s['always'] + s['conditional'] + s['dead'] == s['static']
+        assert s['always_weight'] + s['conditional_weight'] == s['expected_per_shot']
+
+    def test_ccz_cswap_and_the_h_ccx_h_triple_each_count_once(self):
+        body = ("ccz q[0], q[1], q[2]; cswap q[0], q[1], q[2]; h q[2]; ccx q[0], q[1], q[2]; "
+                "h q[2]; cx q[0], q[1]; x q[3];")
+        circ, prof = self.profile(body)
+        assert prof.names == ['ccz', 'cswap', 'h;ccx;h'] and prof.op_index.tolist() == [0, 1, 2]
+        assert prof.static_count == toffoli_count(circ) == 3
+        assert prof.executed.tolist() == [8, 8, 8] and prof.expected_per_shot == 3.0
+
+    def test_other_phase_flip_triples_and_gates_are_not_toffoli_like(self):
+        _, prof = self.profile("h q[2]; cx q[0], q[2]; h q[2]; cx q[0], q[1]; cz q[0], q[1];")
+        assert prof.static_count == 0 and prof.expected_per_shot == 0.0
+        assert prof.always.size == prof.conditional.size == prof.dead.size == 0
+
+    def test_it_agrees_with_the_simulator_counter_on_random_outcomes(self):
+        body = ("h q[3]; b[0] = measure q[3]; reset q[3]; if (b[0]) ccx q[0], q[1], q[2]; "
+                "ccx q[0], q[1], q[2];")
+        values = np.arange(64) % 8
+        circ, prof = self.profile(body, nq=4, nb=1, batches=[values], seed=5)
+        sim = BitPhaseSimulator(4, 1, shots=64, seed=5, count_toffoli=True)
+        self.load(sim, values)
+        sim.run(circ)
+        assert prof.expected_per_shot == sim.toffoli_per_shot
+        assert prof.executed[1] == 64 and 0 < prof.executed[0] < 64
+        assert prof.conditional.tolist() == [0]
+
+    def test_batches_add_up_to_the_same_profile_as_one_batch(self):
+        _, one = self.profile(self.CLASSES)
+        _, two = self.profile(self.CLASSES, batches=[np.arange(4), np.arange(4, 8)])
+        assert two.n_inputs == 8 and two.executed.tolist() == one.executed.tolist()
+
+    def test_a_plain_list_of_ops_is_accepted(self):
+        circ = circuit(self.CLASSES, 5, 2)
+        prof = toffoli_profile(circ.ops, 5, 2, self.load, self.all8)
+        assert prof.executed.tolist() == [8, 4, 0]
+
+    def test_a_circuit_outside_the_model_is_refused_before_any_run(self):
+        with pytest.raises(BitPhaseModelError):
+            toffoli_profile(circuit("ccx q[0], q[1], q[2]; h q[0];", 3), 3, 0, self.load, self.all8)
