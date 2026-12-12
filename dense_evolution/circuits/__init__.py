@@ -2,6 +2,11 @@
 from .gates import GATES, PARAMETRIC_GATES, GATE_IDS
 from .parser import QASMParser, QASMCircuit, QASMUnsupportedError
 from .compiler import QuantumTranspiler
+from .reduce import (
+    cancel_inverse_pairs, greedy_delete, equivalence_check,
+    exhaustive_equivalence, reduce_with_counterexamples,
+    gate_counts, toffoli_count, circuit_to_qasm3,
+)
 from .registry import HAS_JAX, NoiseModel, NoiseSpec, QuantumHardwareRegistry
 from .topology import entangling_layer, VALID_PATTERNS
 from .qft import qft
@@ -23,6 +28,9 @@ __all__ = [
     "GATES", "PARAMETRIC_GATES", "GATE_IDS",
     "QASMParser", "QASMCircuit", "QASMUnsupportedError",
     "QuantumTranspiler",
+    "cancel_inverse_pairs", "greedy_delete", "equivalence_check",
+    "exhaustive_equivalence", "reduce_with_counterexamples",
+    "gate_counts", "toffoli_count", "circuit_to_qasm3",
     "HAS_JAX", "NoiseModel", "NoiseSpec", "QuantumHardwareRegistry",
     "entangling_layer", "VALID_PATTERNS",
     "qft",
