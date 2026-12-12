@@ -41,7 +41,7 @@ pydantic==2.14.3
 
 # mcp extra
 mcp==2.3.0
-httpx==0.28.1
+httpx==0.29.0
 
 # CI-only, not in pyproject.toml but installed in ci.yml for specific tests
 pandas==3.0.3
