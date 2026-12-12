@@ -27,6 +27,13 @@ A deletion that passes the check on the inputs it was given is only as good
 as those inputs: confirm the final circuit on every input of the problem (the
 circuits these tools are meant for have a small input space, so that
 confirmation can be exhaustive).
+
+What "equivalent" means here: the same qubit bits and the same global phase
+for every input, for the seeds that were run. A circuit with random
+measurement outcomes has one run per input and seed, not every combination of
+outcomes, so a gate that "never fires" has not fired in the runs that were
+made; this is evidence, not a proof. Cancelling inverse pairs is the only
+rewrite that is exact by construction.
 """
 from __future__ import annotations
 
