@@ -277,3 +277,33 @@ class TestApiDetails:
         assert len(sim.compile(circ)) == 2
         sim.run(circ.ops)
         assert sim.read_register([0, 1]).tolist() == [3]
+
+
+class TestToffoliCounter:
+    def count(self, body, nq, nb=0, shots=4, qubits=None):
+        sim = BitPhaseSimulator(nq, nb, shots=shots, count_toffoli=True)
+        if qubits is not None:
+            sim.write_register(qubits, np.arange(shots))
+        sim.run(circuit(body, nq, nb))
+        return sim
+
+    def test_unconditional_gates_count_once_per_shot(self):
+        sim = self.count("ccx q[0], q[1], q[2]; cswap q[0], q[1], q[2]; cx q[0], q[1]; x q[0];", 3)
+        assert sim.toffoli_executed == 8 and sim.toffoli_per_shot == 2.0
+
+    def test_conditioned_gates_count_only_where_the_condition_holds(self):
+        sim = self.count("b[0] = measure q[0]; if (b[0]) ccx q[0], q[1], q[2];", 3, nb=1, qubits=[0, 1])
+        assert sim.toffoli_executed == 2                       # shots 1 and 3 have q0 = 1
+
+    def test_h_ccx_h_counts_once_and_h_cx_h_not_at_all(self):
+        assert self.count("h q[2]; ccx q[0], q[1], q[2]; h q[2];", 3).toffoli_executed == 4
+        assert self.count("h q[1]; cx q[0], q[1]; h q[1];", 2).toffoli_executed == 0
+
+    def test_counter_is_off_by_default_and_resets_with_the_state(self):
+        sim = BitPhaseSimulator(3, shots=4)
+        sim.run(circuit("ccx q[0], q[1], q[2];", 3))
+        assert sim.toffoli_executed == 0
+        sim = self.count("ccx q[0], q[1], q[2];", 3)
+        assert sim.toffoli_executed == 4
+        sim.reset_state()
+        assert sim.toffoli_executed == 0

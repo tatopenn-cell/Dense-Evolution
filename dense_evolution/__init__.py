@@ -4,6 +4,11 @@ High-performance quantum statevector simulator optimized for NISQ circuits.
 """
 from .backends.statevector import DenseSVSimulator
 from .circuits.parser import QASMParser, QASMCircuit, QASMUnsupportedError
+from .circuits.reduce import (
+    cancel_inverse_pairs, greedy_delete, equivalence_check,
+    exhaustive_equivalence, reduce_with_counterexamples,
+    gate_counts, toffoli_count, circuit_to_qasm3,
+)
 from .circuits.compiler import QuantumTranspiler
 from .noise import (NoiseModel, NoiseSpec, global_depolarizing_channel, amplitude_damping_channel,
                      phaseflip_channel_exact, cosmic_ray_burst_profile, oscillating_p_eff,
@@ -84,6 +89,9 @@ __all__ = [
     "DenseSVSimulator", "MPSSimulator", "BitPhaseSimulator", "BitPhaseModelError",
     # Circuits -- representation, parsing, compilation
     "QASMParser", "QASMCircuit", "QASMUnsupportedError", "QuantumTranspiler",
+    "cancel_inverse_pairs", "greedy_delete", "equivalence_check",
+    "exhaustive_equivalence", "reduce_with_counterexamples",
+    "gate_counts", "toffoli_count", "circuit_to_qasm3",
     "NoiseModel", "NoiseSpec", "QuantumHardwareRegistry",
     "GATES", "PARAMETRIC_GATES", "GATE_IDS",
     "entangling_layer", "qft",

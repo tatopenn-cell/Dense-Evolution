@@ -67,19 +67,28 @@ class BitPhaseSimulator:
     shots             : number of independent runs (inputs) simulated together
     seed              : seed of the generator that draws the random outcomes of
                         X-basis measurements
+    count_toffoli     : count the Toffoli-like gates that actually run (a CCX,
+                        a CSWAP, a CCZ or an ``h; ccx; h`` triple counts once
+                        per shot where its condition holds), in
+                        ``toffoli_executed``
 
     Attributes
     ----------
     qubits : bool array ``(n_qubits, shots)`` -- the bit of every qubit
     cbits  : bool array ``(n_cbits, shots)`` -- the classical bits
     phase_turns : float array ``(shots,)`` -- global phase in [0, 1) turns
+    toffoli_executed : total executed Toffoli-like gates over all shots (only
+                       with ``count_toffoli=True``); ``toffoli_per_shot`` is the
+                       average per shot
     """
 
     def __init__(self, n_qubits: int, n_cbits: int = 0, shots: int = 1,
-                 seed: Optional[int] = None):
+                 seed: Optional[int] = None, count_toffoli: bool = False):
         if n_qubits <= 0 or shots <= 0 or n_cbits < 0:
             raise ValueError("n_qubits and shots must be positive, n_cbits >= 0")
         self.n_qubits, self.n_cbits, self.shots = n_qubits, n_cbits, shots
+        self.count_toffoli = count_toffoli
+        self.toffoli_executed = 0
         self._rng = np.random.default_rng(seed)
         self.reset_state()
 
@@ -90,6 +99,12 @@ class BitPhaseSimulator:
         self.cbits = np.zeros((self.n_cbits, self.shots), dtype=bool)
         self._half = np.zeros(self.shots, dtype=bool)        # parity of half turns
         self._frac = np.zeros(self.shots, dtype=np.float64)  # other phase, in [0, 1)
+        self.toffoli_executed = 0
+
+    @property
+    def toffoli_per_shot(self) -> float:
+        """Average executed Toffoli-like gates per shot (``count_toffoli=True``)."""
+        return self.toffoli_executed / self.shots
 
     @property
     def phase_turns(self) -> np.ndarray:
@@ -183,7 +198,7 @@ class BitPhaseSimulator:
                     and ops[i + 1]['qubits'][-1] == q and q not in ops[i + 1]['qubits'][:-1]
                     and is_gate(ops[i + 2], 'h') and ops[i + 2]['qubits'] == [q]
                     and cond_of(ops[i + 1]) == cond and cond_of(ops[i + 2]) == cond):
-                return [(_PH, tuple(ops[i + 1]['qubits']), 0.5, cond)], 3
+                return [(_PH, tuple(ops[i + 1]['qubits']), 0.5, int(ops[i + 1]['name'] == 'ccx'), cond)], 3
             raise BitPhaseModelError(
                 f"'h' on qubit {q} (op {i}) is outside the bit-and-phase model: it leaves the "
                 "qubit in a superposition that later gates can entangle. Only "
@@ -202,17 +217,17 @@ class BitPhaseSimulator:
         if name in ('i', 'id'):
             return [], 1
         if name in _FIXED_TURNS:
-            return [(_PH, (qs[0],), _FIXED_TURNS[name], cond)], 1
+            return [(_PH, (qs[0],), _FIXED_TURNS[name], 0, cond)], 1
         if name in ('p', 'u1'):
-            return [(_PH, (qs[0],), float(ps[0]) / _TWO_PI, cond)], 1
+            return [(_PH, (qs[0],), float(ps[0]) / _TWO_PI, 0, cond)], 1
         if name == 'rz':
             return [(_RZ, qs[0], float(ps[0]) / _TWO_PI, cond)], 1
         if name == 'cz':
-            return [(_PH, tuple(qs), 0.5, cond)], 1
+            return [(_PH, tuple(qs), 0.5, 0, cond)], 1
         if name == 'ccz':
-            return [(_PH, tuple(qs), 0.5, cond)], 1
+            return [(_PH, tuple(qs), 0.5, 1, cond)], 1
         if name == 'cp':
-            return [(_PH, tuple(qs), float(ps[0]) / _TWO_PI, cond)], 1
+            return [(_PH, tuple(qs), float(ps[0]) / _TWO_PI, 0, cond)], 1
         raise BitPhaseModelError(
             f"gate '{name}' (op {i}) is outside the bit-and-phase model: it is neither a "
             "permutation of basis states nor a diagonal gate.")
@@ -228,6 +243,7 @@ class BitPhaseSimulator:
         half, frac = self._half, self._frac
         rng, shots = self._rng, self.shots
         key, mask, ver = None, None, 0
+        count = self.count_toffoli
         for code in prog:
             cond = code[-1]
             if cond:
@@ -250,12 +266,16 @@ class BitPhaseSimulator:
                 else:
                     q[code[1]] ^= m
             elif op == _CCX:
+                if count:
+                    self.toffoli_executed += shots if m is None else int(m.sum())
                 d = q[code[1]] & q[code[2]]
                 if m is not None:
                     d &= m
                 q[code[3]] ^= d
             elif op == _PH:
                 qs, turns = code[1], code[2]
+                if count and code[3]:
+                    self.toffoli_executed += shots if m is None else int(m.sum())
                 bits = q[qs[0]]
                 for a in qs[1:]:
                     bits = bits & q[a]
@@ -273,6 +293,8 @@ class BitPhaseSimulator:
                 q[code[1]] ^= d
                 q[code[2]] ^= d
             elif op == _CSWAP:
+                if count:
+                    self.toffoli_executed += shots if m is None else int(m.sum())
                 d = (q[code[2]] ^ q[code[3]]) & q[code[1]]
                 if m is not None:
                     d &= m
